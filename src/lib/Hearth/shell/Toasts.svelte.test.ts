@@ -13,6 +13,7 @@ import {
 	enterEditMode,
 	hearthConfig,
 	offerUndo,
+	partLoadFailed,
 	saveFailure,
 	saveState,
 	undoOffer,
@@ -23,7 +24,13 @@ import { get } from 'svelte/store';
 import { LAYERS } from '$lib/core/theme';
 import Toasts from './Toasts.svelte';
 import source from './Toasts.svelte?raw';
+import { reloadWhenReachable } from '$lib/core/app/reload';
 import { english as en } from '$lib/core/i18n/testing';
+
+vi.mock('$lib/core/app/reload', async (importOriginal) => ({
+	...(await importOriginal<typeof import('$lib/core/app/reload')>()),
+	reloadWhenReachable: vi.fn()
+}));
 
 function zIndexOf(selector: string) {
 	const rule = source.match(new RegExp(`\\n\\t${selector.replace('.', '\\.')} \\{([^}]*)\\}`));
@@ -41,6 +48,8 @@ describe('Toasts', () => {
 		hearthLoadError.set(null);
 		hearthLoadErrorKind.set(null);
 		configurationLoadError.set(null);
+		partLoadFailed.set(false);
+		vi.mocked(reloadWhenReachable).mockReset();
 		health.set('booting');
 		copyState.set('idle');
 		saveState.set('idle');
@@ -83,6 +92,71 @@ describe('Toasts', () => {
 		const status = screen.getByRole('status');
 		expect(status.textContent).toContain(en.hearth_connection_degraded);
 		expect(status.textContent).not.toContain(en.hearth_connection_lost);
+	});
+
+	it.each(['lost', 'degraded'] as const)('offers a reload while %s', async (state) => {
+		let answer: (reachable: boolean) => void = () => {};
+		vi.mocked(reloadWhenReachable).mockReturnValue(new Promise((resolve) => (answer = resolve)));
+		await settle(state);
+		const button = screen.getByRole('button', { name: en.hearth_reload });
+		await fireEvent.click(button);
+		await fireEvent.click(button);
+		expect(reloadWhenReachable).toHaveBeenCalledOnce();
+		expect(button.getAttribute('aria-disabled')).toBe('true');
+
+		await act(() => answer(false));
+		expect(button.getAttribute('aria-disabled')).toBe('false');
+		const banner = document.querySelector('.connection-toast')!;
+		const status = screen.getByRole('status');
+		expect(banner.textContent).toContain(en.hearth_server_unreachable);
+		expect(status.textContent).not.toContain(en.hearth_server_unreachable);
+		await act(() => vi.advanceTimersByTime(100));
+		expect(status.textContent).toContain(en.hearth_server_unreachable);
+
+		// a second try that fails as well is announced again and shown in full
+		await act(() => vi.advanceTimersByTime(4000));
+		vi.mocked(reloadWhenReachable).mockResolvedValue(false);
+		await fireEvent.click(button);
+		await act(async () => {});
+		expect(status.textContent).not.toContain(en.hearth_server_unreachable);
+		await act(() => vi.advanceTimersByTime(7900));
+		expect(status.textContent).toContain(en.hearth_server_unreachable);
+		await act(() => vi.advanceTimersByTime(100));
+		expect(banner.textContent).not.toContain(en.hearth_server_unreachable);
+		expect(status.textContent).not.toContain(en.hearth_server_unreachable);
+	});
+
+	it('can reload again when the page stayed after all', async () => {
+		vi.mocked(reloadWhenReachable).mockResolvedValue(true);
+		await settle('lost');
+		const button = screen.getByRole('button', { name: en.hearth_reload });
+		await fireEvent.click(button);
+		await act(async () => {});
+		expect(screen.getByRole('status').textContent).not.toContain(en.hearth_server_unreachable);
+		await fireEvent.click(button);
+		expect(reloadWhenReachable).toHaveBeenCalledTimes(2);
+	});
+
+	it.each([
+		['the settings file', () => configurationLoadError.set('broken')],
+		['a part of the page', () => partLoadFailed.set(true)],
+		['the dashboard file', () => hearthLoadError.set('broken')]
+	])('checks the server before reloading after %s failed to load', async (_name, fail) => {
+		vi.mocked(reloadWhenReachable).mockResolvedValue(false);
+		render(Toasts);
+		await act(() => fail());
+		await fireEvent.click(screen.getByRole('button', { name: en.hearth_reload }));
+		expect(reloadWhenReachable).toHaveBeenCalledOnce();
+		await waitFor(() =>
+			expect(screen.getByRole('alert').textContent).toContain(en.hearth_server_unreachable)
+		);
+	});
+
+	it('offers no reload while editing, which would drop the unsaved layout', async () => {
+		hearthEditMode.set(true);
+		await settle('lost');
+		expect(document.querySelector('.connection-toast')).toBeTruthy();
+		expect(screen.queryByRole('button', { name: en.hearth_reload })).toBeNull();
 	});
 
 	it.each(['booting', 'connected'] as const)(

@@ -89,6 +89,15 @@ describe('boot screen', () => {
 		expect(await screen.findByRole('dialog', { name: 'Sign in' })).toBeTruthy();
 	});
 
+	it('closes the token prompt once the connection works after all', async () => {
+		render(Page, { data });
+		tokenNeeded.set(true);
+		expect(await screen.findByRole('dialog', { name: 'Sign in' })).toBeTruthy();
+		tokenNeeded.set(false);
+		await tick();
+		expect(screen.queryByRole('dialog', { name: 'Sign in' })).toBeNull();
+	});
+
 	it('asks to sign in instead of spinning while a token is needed', async () => {
 		const { container } = render(Page, { data });
 		tokenNeeded.set(true);

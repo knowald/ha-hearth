@@ -887,6 +887,7 @@
 	"hearth_server_settings": "Server settings",
 	"hearth_server_settings_note": "These apply to every screen and are saved to configuration.yaml when you choose Save. A screen can pick its own language, motion and touch feedback under This screen.",
 	"hearth_server_settings_saved": "Server settings saved to configuration.yaml",
+	"hearth_server_unreachable": "Hearth is not answering. Try again in a moment.",
 	"hearth_set_value": "Set",
 	"hearth_settings_changed_count": "{count} changed",
 	"hearth_settings_file_unreadable": "Settings file could not be read; defaults are in use",

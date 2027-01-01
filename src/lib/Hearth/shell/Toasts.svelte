@@ -6,7 +6,7 @@
 	import { health } from '$lib/core/ha/connection';
 	import { commandFailure, dismissCommandFailure } from '$lib/core/ha/commands';
 	import { lang, fill } from '$lib/core/i18n';
-	import { reloadPage } from '$lib/core/app/reload';
+	import { reloadWhenReachable } from '$lib/core/app/reload';
 	import {
 		configurationLoadError,
 		copyState,
@@ -50,6 +50,37 @@
 		return () => clearTimeout(timer);
 	});
 
+	let checking = $state(false);
+	let unreachable = $state(false);
+
+	async function reload() {
+		if (checking) return;
+		checking = true;
+		unreachable = false;
+		try {
+			unreachable = !(await reloadWhenReachable());
+		} finally {
+			checking = false;
+		}
+	}
+
+	$effect(() => {
+		if (!unreachable) return;
+		const timer = setTimeout(() => (unreachable = false), 8000);
+		return () => clearTimeout(timer);
+	});
+
+	// a beat late for the same reason as undoAnnouncement: a second failed try
+	// may follow the first within milliseconds
+	let unreachableAnnouncement = $state('');
+	$effect(() => {
+		unreachableAnnouncement = '';
+		if (!unreachable) return;
+		const text = $lang('hearth_server_unreachable');
+		const timer = setTimeout(() => (unreachableAnnouncement = text), 100);
+		return () => clearTimeout(timer);
+	});
+
 	const hearthErrorCopy: Record<HearthErrorKind, [string, string]> = {
 		unreadable: ['hearth_config_unreadable', 'hearth_config_unreadable_hint'],
 		version: ['hearth_config_version_unsupported', 'hearth_config_version_hint'],
@@ -78,6 +109,7 @@
 		[
 			shownIssue &&
 				$lang(shownIssue === 'lost' ? 'hearth_connection_lost' : 'hearth_connection_degraded'),
+			unreachableAnnouncement,
 			$saveState === 'saved' && $lang('saved'),
 			$copyState === 'copied' && $lang('copied'),
 			undoAnnouncement
@@ -87,19 +119,40 @@
 	);
 </script>
 
+{#snippet reloadButton()}
+	<!-- aria-disabled keeps the focus that disabled would drop -->
+	<button type="button" class="load-error-action" aria-disabled={checking} onclick={reload}>
+		{$lang('hearth_reload')}
+	</button>
+{/snippet}
+
 <div class="announcer" role="status">{announcement}</div>
 
 {#if shownIssue}
 	<div
 		class="connection-toast"
 		class:degraded={shownIssue === 'degraded'}
-		aria-hidden="true"
 		transition:fade={{ duration: $motion ? MOTION.slow : 0 }}
 	>
 		<Icon name={shownIssue === 'lost' ? 'cloud_off' : 'sync_problem'} size={ICON.control} />
-		{$lang(shownIssue === 'lost' ? 'hearth_connection_lost' : 'hearth_connection_degraded')}
+		<span aria-hidden="true">
+			{#if unreachable}
+				{$lang('hearth_server_unreachable')}
+			{:else}
+				{$lang(shownIssue === 'lost' ? 'hearth_connection_lost' : 'hearth_connection_degraded')}
+			{/if}
+		</span>
+		<!-- a reload would drop the unsaved layout -->
+		{#if !$hearthEditMode}
+			{@render reloadButton()}
+		{/if}
 	</div>
 {/if}
+{#snippet unreachableNote()}
+	{#if unreachable}
+		<span aria-hidden="true">{$lang('hearth_server_unreachable')}</span>
+	{/if}
+{/snippet}
 {#if $hearthLoadError || $configurationLoadError || $partLoadFailed}
 	<div class="load-errors">
 		{#if $configurationLoadError}
@@ -109,10 +162,9 @@
 					<strong>{$lang('hearth_settings_file_unreadable')}</strong>
 					<span>{$lang('hearth_settings_file_unreadable_hint')}</span>
 					<span class="detail">{$configurationLoadError}</span>
+					{@render unreachableNote()}
 				</div>
-				<button type="button" class="load-error-action" onclick={reloadPage}>
-					{$lang('hearth_reload')}
-				</button>
+				{@render reloadButton()}
 			</div>
 		{/if}
 		{#if $partLoadFailed}
@@ -120,10 +172,9 @@
 				<Icon name="error" size={ICON.control} />
 				<div class="load-error-copy">
 					<strong>{$lang('hearth_could_not_load_component')}</strong>
+					{@render unreachableNote()}
 				</div>
-				<button type="button" class="load-error-action" onclick={reloadPage}>
-					{$lang('hearth_reload')}
-				</button>
+				{@render reloadButton()}
 			</div>
 		{/if}
 		{#if $hearthLoadError}
@@ -134,10 +185,9 @@
 					<span>{$lang(hearthErrorTitle[1])}</span>
 					<span>{$lang('hearth_editing_is_disabled_to_protect_the')}</span>
 					<span class="detail">{$hearthLoadError}</span>
+					{@render unreachableNote()}
 				</div>
-				<button type="button" class="load-error-action" onclick={reloadPage}>
-					{$lang('hearth_reload')}
-				</button>
+				{@render reloadButton()}
 			</div>
 		{/if}
 	</div>
@@ -248,8 +298,10 @@
 		z-index: var(--h-layer-alert);
 		display: flex;
 		align-items: center;
-		gap: 8px;
-		padding: 10px 16px;
+		gap: 10px;
+		width: max-content;
+		max-width: calc(100 * var(--h-vw) - 32px);
+		padding: 10px 10px 10px 16px;
 		border-radius: var(--h-radius-md);
 		background: linear-gradient(180deg, var(--h-sheet-0), var(--h-sheet-1));
 		border: 1px solid rgb(var(--h-accent-rgb) / calc(0.18 * var(--h-accent-scale)));
@@ -322,6 +374,18 @@
 		font-size: var(--h-type-secondary);
 		font-weight: 600;
 		cursor: pointer;
+	}
+
+	/* the interface scale must not shrink it under a finger */
+	@media (pointer: coarse) {
+		.load-error-action {
+			min-height: var(--h-touch-target);
+		}
+	}
+
+	.load-error-action[aria-disabled='true'] {
+		opacity: 0.5;
+		cursor: default;
 	}
 
 	.save-toast {
