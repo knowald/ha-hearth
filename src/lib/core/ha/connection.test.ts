@@ -6,8 +6,10 @@ import {
 	ERR_CANNOT_CONNECT,
 	ERR_INVALID_AUTH,
 	ERR_INVALID_HTTPS_TO_HTTP,
+	subscribeEntities,
 	type Connection
 } from 'home-assistant-js-websocket';
+import { holdReloads } from '../app/reload';
 import {
 	authentication,
 	authorizedFetch,
@@ -23,6 +25,7 @@ import {
 	subscribeHearthEvents,
 	tokenNeeded
 } from './connection';
+import { states } from './entities';
 
 vi.mock('home-assistant-js-websocket', async (importOriginal) => ({
 	...(await importOriginal<typeof import('home-assistant-js-websocket')>()),
@@ -359,7 +362,11 @@ describe('Ingress authentication', () => {
 			}
 		});
 		const navigation = { href: '' };
-		vi.stubGlobal('document', { location: navigation });
+		vi.stubGlobal('document', {
+			location: navigation,
+			addEventListener: vi.fn(),
+			removeEventListener: vi.fn()
+		});
 		await authentication({ hassUrl: '/' });
 		expect(navigation.href).toBe('');
 		expect(vi.mocked(createConnection).mock.calls[0][0]?.auth?.data?.access_token).toBe(
@@ -470,6 +477,24 @@ describe('authorizedFetch', () => {
 		});
 		await authentication({ hassUrl: 'http://localhost:8123', token: 'screen' });
 		expect(await signature()).toBe('Bearer signed-in');
+	});
+
+	it('keeps a session that arrived while an earlier one failed to renew', async () => {
+		vi.spyOn(console, 'warn').mockImplementation(() => {});
+		let fail = () => {};
+		panel({
+			data: { access_token: 'stale' },
+			expired: true,
+			refreshAccessToken: () =>
+				new Promise((_resolve, reject) => (fail = () => reject(ERR_INVALID_AUTH)))
+		});
+		await authentication({ hassUrl: 'http://localhost:8123', token: 'screen' });
+		const signing = signature();
+		panel({ data: { access_token: 'administrator' } });
+		await authentication({ hassUrl: 'http://localhost:8123', token: 'screen' });
+		fail();
+		await signing;
+		expect(await signature()).toBe('Bearer administrator');
 	});
 
 	it('falls back to the stored token when the session cannot be renewed', async () => {
@@ -676,5 +701,653 @@ describe('subscriptions', () => {
 		await settle();
 		stopConnection();
 		expect(get(automationEvents)).toBe('pending');
+	});
+});
+
+describe('recovery', () => {
+	type SocketMode = 'answers' | 'silent' | 'refuses' | 'down' | 'stuck';
+	let mode: SocketMode;
+	let sockets: FakeWebSocket[];
+
+	/** A Home Assistant socket that can fall silent without closing, as on a dropped network. */
+	class FakeWebSocket extends EventTarget {
+		static OPEN = 1;
+		OPEN = 1;
+		readyState = 0;
+		sent: { id?: number; type: string }[] = [];
+		constructor() {
+			super();
+			sockets.push(this);
+			setTimeout(() => {
+				if (mode === 'stuck') return;
+				if (mode === 'down') return this.close();
+				this.readyState = 1;
+				this.dispatchEvent(new Event('open'));
+			});
+		}
+		send(data: string) {
+			if (mode === 'silent') return;
+			const message = JSON.parse(data) as { id?: number; type: string };
+			this.sent.push(message);
+			if (message.type === 'auth') {
+				this.answer(
+					mode === 'refuses'
+						? { type: 'auth_invalid' }
+						: { type: 'auth_ok', ha_version: '2026.12.4' }
+				);
+			} else if (message.type === 'ping') {
+				this.answer({ id: message.id, type: 'pong' });
+			} else {
+				this.answer({ id: message.id, type: 'result', success: true, result: null });
+			}
+		}
+		answer(message: unknown) {
+			setTimeout(() =>
+				this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(message) }))
+			);
+		}
+		close() {
+			if (this.readyState === 3) return;
+			this.readyState = 3;
+			// a dead network cannot finish the closing handshake
+			if (mode === 'silent') return;
+			setTimeout(() => this.dispatchEvent(new Event('close')));
+		}
+	}
+
+	beforeEach(async () => {
+		vi.useFakeTimers();
+		for (const method of ['error', 'warn', 'debug'] as const) {
+			vi.spyOn(console, method).mockImplementation(() => {});
+		}
+		mode = 'answers';
+		sockets = [];
+		vi.stubGlobal('WebSocket', FakeWebSocket);
+		const library = await vi.importActual<typeof import('home-assistant-js-websocket')>(
+			'home-assistant-js-websocket'
+		);
+		vi.mocked(createConnection).mockImplementation(library.createConnection);
+		vi.mocked(subscribeEntities).mockImplementation((_connection, receive) => {
+			receive({});
+			return () => {};
+		});
+	});
+
+	afterEach(() => {
+		stopConnection();
+		vi.mocked(createConnection).mockReset();
+		vi.mocked(subscribeEntities).mockReset();
+		states.set(undefined as never);
+		holdReloads(false);
+	});
+
+	const openSockets = () => sockets.filter((socket) => socket.readyState === 1);
+
+	describe('with a configured token', () => {
+		beforeEach(async () => {
+			startConnection({ hassUrl: 'http://localhost:8123', token: 'test' });
+			await vi.advanceTimersByTimeAsync(100);
+			expect(get(health)).toBe('connected');
+		});
+
+		it('signs in, then asks for grouped messages under the id the library leaves free', () => {
+			const ids = sockets[0].sent.slice(1).map((message) => message.id);
+			expect(sockets[0].sent.slice(0, 2)).toEqual([
+				{ type: 'auth', access_token: 'test' },
+				{ type: 'supported_features', id: 1, features: { coalesce_messages: 1 } }
+			]);
+			expect(new Set(ids).size).toBe(ids.length);
+		});
+
+		it('keeps a socket that answers', async () => {
+			await vi.advanceTimersByTimeAsync(10 * 60_000);
+			expect(get(health)).toBe('connected');
+			expect(sockets).toHaveLength(1);
+		});
+
+		it('replaces a socket that falls silent without closing, however long it worked', async () => {
+			await vi.advanceTimersByTimeAsync(2 * 60_000);
+			mode = 'silent';
+			await vi.advanceTimersByTimeAsync(41_000);
+			expect(get(health)).toBe('lost');
+			mode = 'answers';
+			await vi.advanceTimersByTimeAsync(30_000);
+			expect(get(health)).toBe('connected');
+			expect(openSockets()).toEqual([sockets.at(-1)]);
+		});
+
+		it.each([
+			['the network returns', () => window.dispatchEvent(new Event('online'))],
+			['the page shows again', () => document.dispatchEvent(new Event('visibilitychange'))]
+		])('checks the socket as soon as %s', async (_name, wake) => {
+			mode = 'silent';
+			wake();
+			await vi.advanceTimersByTimeAsync(11_000);
+			expect(get(health)).toBe('lost');
+		});
+
+		it('does not check the socket just because the page was hidden', async () => {
+			vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+			mode = 'silent';
+			document.dispatchEvent(new Event('visibilitychange'));
+			await vi.advanceTimersByTimeAsync(11_000);
+			expect(get(health)).toBe('connected');
+		});
+
+		it('does not blame a new socket for a check the old one left unanswered', async () => {
+			mode = 'silent';
+			window.dispatchEvent(new Event('online'));
+			await vi.advanceTimersByTimeAsync(5_000);
+			mode = 'answers';
+			sockets[0].close();
+			await vi.advanceTimersByTimeAsync(10_000);
+			expect(get(health)).toBe('connected');
+			expect(sockets).toHaveLength(2);
+			expect(console.warn).not.toHaveBeenCalled();
+		});
+
+		it('gives up on a reconnect that stalls during sign-in and tries again', async () => {
+			sockets[0].close();
+			mode = 'silent';
+			await vi.advanceTimersByTimeAsync(5_000);
+			expect(get(health)).toBe('lost');
+			mode = 'answers';
+			await vi.advanceTimersByTimeAsync(20_000);
+			expect(get(health)).toBe('connected');
+		});
+
+		it('closes the socket of an attempt it gives up, even if that signs in later', async () => {
+			sockets[0].close();
+			mode = 'silent';
+			await vi.advanceTimersByTimeAsync(20_500);
+			const late = sockets[1];
+			expect(late.readyState).toBe(3);
+			mode = 'answers';
+			late.answer({ type: 'auth_ok', ha_version: '2026.12.4' });
+			await vi.advanceTimersByTimeAsync(5_000);
+			expect(get(health)).toBe('connected');
+			expect(openSockets()).toHaveLength(1);
+		});
+
+		it('allows Home Assistant 20 s to answer the sign-in', async () => {
+			sockets[0].close();
+			mode = 'silent';
+			await vi.advanceTimersByTimeAsync(18_000);
+			sockets[1].answer({ type: 'auth_ok', ha_version: '2026.12.4' });
+			await vi.advanceTimersByTimeAsync(100);
+			expect(get(health)).toBe('connected');
+			expect(sockets).toHaveLength(2);
+		});
+
+		it('does not log in early when the network changes after a refusal', async () => {
+			mode = 'refuses';
+			sockets[0].close();
+			await vi.advanceTimersByTimeAsync(1_000);
+			window.dispatchEvent(new Event('online'));
+			await vi.advanceTimersByTimeAsync(25_000);
+			expect(sockets).toHaveLength(2);
+		});
+
+		it('notices a refusal whose socket never finishes closing', async () => {
+			sockets[0].close();
+			mode = 'silent';
+			await vi.advanceTimersByTimeAsync(1_000);
+			sockets[1].answer({ type: 'auth_invalid' });
+			await vi.advanceTimersByTimeAsync(28_000);
+			expect(sockets).toHaveLength(2);
+			mode = 'answers';
+			await vi.advanceTimersByTimeAsync(3_000);
+			expect(get(health)).toBe('connected');
+		});
+
+		it('keeps the lost banner while a new token cannot reach Home Assistant', async () => {
+			mode = 'down';
+			startConnection({ hassUrl: 'http://localhost:8123', token: 'new' });
+			await vi.advanceTimersByTimeAsync(10_000);
+			expect(get(health)).toBe('lost');
+		});
+
+		it('does not bring back a connection that was replaced while it was reconnecting', async () => {
+			sockets[0].close();
+			mode = 'silent';
+			await vi.advanceTimersByTimeAsync(1_000);
+			const abandoned = sockets[1];
+			mode = 'answers';
+			startConnection({ hassUrl: 'http://localhost:8123', token: 'new' });
+			await vi.advanceTimersByTimeAsync(100);
+			abandoned.answer({ type: 'auth_ok', ha_version: '2026.12.4' });
+			await vi.advanceTimersByTimeAsync(5_000);
+			expect(get(health)).toBe('connected');
+			expect(abandoned.readyState).toBe(3);
+			expect(openSockets()).toEqual([sockets.at(-1)]);
+		});
+
+		it('ignores a refusal of a connection that was replaced', async () => {
+			sockets[0].close();
+			mode = 'silent';
+			await vi.advanceTimersByTimeAsync(1_000);
+			const abandoned = sockets[1];
+			mode = 'answers';
+			startConnection({ hassUrl: 'http://localhost:8123', token: 'new' });
+			await vi.advanceTimersByTimeAsync(100);
+			const replacement = get(connection);
+			abandoned.answer({ type: 'auth_invalid' });
+			await vi.advanceTimersByTimeAsync(31_000);
+			expect(get(connection)).toBe(replacement);
+			expect(get(health)).toBe('connected');
+		});
+
+		it('starts over after a reconnect was refused, waiting longer each time', async () => {
+			mode = 'refuses';
+			sockets[0].close();
+			await vi.advanceTimersByTimeAsync(1_000);
+			const refusedBy = async (seconds: number) => {
+				await vi.advanceTimersByTimeAsync(seconds * 1000);
+				return sockets.length - 2;
+			};
+			expect(await refusedBy(28)).toBe(0);
+			expect(await refusedBy(2)).toBe(1);
+			expect(get(health)).toBe('lost');
+			expect(await refusedBy(58)).toBe(1);
+			expect(await refusedBy(3)).toBe(2);
+			expect(await refusedBy(118)).toBe(2);
+			expect(await refusedBy(3)).toBe(3);
+			expect(await refusedBy(60 * 60)).toBe(15);
+			expect(get(health)).toBe('lost');
+			mode = 'answers';
+			await vi.advanceTimersByTimeAsync(5 * 60_000);
+			expect(get(health)).toBe('connected');
+		});
+
+		it('leaves nothing running once stopped', async () => {
+			mode = 'refuses';
+			sockets[0].close();
+			await vi.advanceTimersByTimeAsync(5_000);
+			stopConnection();
+			const opened = sockets.length;
+			await vi.advanceTimersByTimeAsync(10 * 60_000);
+			expect(sockets).toHaveLength(opened);
+			expect(vi.getTimerCount()).toBe(0);
+		});
+
+		it('stops listening for the network and the page once stopped', async () => {
+			const watched = [
+				[window, 'online'],
+				[document, 'visibilitychange']
+			] as const;
+			const added = watched.map(([target]) => vi.spyOn(target, 'addEventListener'));
+			const removed = watched.map(([target]) => vi.spyOn(target, 'removeEventListener'));
+			startConnection({ hassUrl: 'http://localhost:8123', token: 'test' });
+			await vi.advanceTimersByTimeAsync(100);
+			removed.forEach((spy) => spy.mockClear());
+			stopConnection();
+			watched.forEach(([, type], index) => {
+				const listener = added[index].mock.calls.find((call) => call[0] === type)![1];
+				expect(removed[index]).toHaveBeenCalledWith(type, listener);
+			});
+		});
+	});
+
+	it('follows up a refused token quickly at first, then backs off', async () => {
+		mode = 'refuses';
+		startConnection({ hassUrl: 'http://localhost:8123', token: 'wrong' });
+		await vi.advanceTimersByTimeAsync(7_000);
+		expect(get(failedAttempts)).toBe(3);
+		await vi.advanceTimersByTimeAsync(28_000);
+		expect(get(failedAttempts)).toBe(3);
+		await vi.advanceTimersByTimeAsync(3_000);
+		expect(get(failedAttempts)).toBe(4);
+	});
+
+	it('ignores the refusal of a first attempt that was replaced', async () => {
+		mode = 'silent';
+		startConnection({ hassUrl: 'http://localhost:8123', token: 'old' });
+		await vi.advanceTimersByTimeAsync(100);
+		mode = 'answers';
+		startConnection({ hassUrl: 'http://localhost:8123', token: 'new' });
+		await vi.advanceTimersByTimeAsync(100);
+		sockets[0].answer({ type: 'auth_invalid' });
+		await vi.advanceTimersByTimeAsync(100);
+		expect(get(tokenNeeded)).toBe(false);
+		expect(get(health)).toBe('connected');
+	});
+
+	it('does not connect after it was stopped during the first sign-in', async () => {
+		mode = 'silent';
+		startConnection({ hassUrl: 'http://localhost:8123', token: 'test' });
+		await vi.advanceTimersByTimeAsync(100);
+		stopConnection();
+		sockets[0].answer({ type: 'auth_ok', ha_version: '2026.12.4' });
+		await vi.advanceTimersByTimeAsync(100);
+		expect(get(connection)).toBeUndefined();
+		expect(openSockets()).toEqual([]);
+	});
+
+	it('gives up on a socket that never opens', async () => {
+		mode = 'stuck';
+		startConnection({ hassUrl: 'http://localhost:8123', token: 'test' });
+		await vi.advanceTimersByTimeAsync(10_100);
+		expect(get(connectionError)).toBe('cannot_connect');
+		expect(sockets[0].readyState).toBe(3);
+		mode = 'answers';
+		await vi.advanceTimersByTimeAsync(3_100);
+		expect(get(health)).toBe('connected');
+	});
+
+	it('keeps trying every 3 s while Home Assistant is down', async () => {
+		mode = 'down';
+		startConnection({ hassUrl: 'http://localhost:8123', token: 'test' });
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(get(connectionError)).toBe('cannot_connect');
+		expect(get(health)).toBe('booting');
+		expect(get(failedAttempts)).toBeGreaterThanOrEqual(19);
+		mode = 'answers';
+		await vi.advanceTimersByTimeAsync(3_100);
+		expect(get(health)).toBe('connected');
+	});
+
+	it('sends one login when it is started twice in a row', async () => {
+		mode = 'refuses';
+		startConnection({ hassUrl: 'http://localhost:8123', token: 'test' });
+		startConnection({ hassUrl: 'http://localhost:8123', token: 'test' });
+		await vi.advanceTimersByTimeAsync(1_000);
+		expect(sockets).toHaveLength(1);
+	});
+
+	it('sends no login for an attempt that was replaced while it was connecting', async () => {
+		mode = 'stuck';
+		startConnection({ hassUrl: 'http://localhost:8123', token: 'old' });
+		await vi.advanceTimersByTimeAsync(100);
+		mode = 'answers';
+		startConnection({ hassUrl: 'http://localhost:8123', token: 'new' });
+		await vi.advanceTimersByTimeAsync(100);
+		sockets[0].dispatchEvent(new Event('open'));
+		expect(sockets[0].sent).toEqual([]);
+		expect(sockets[0].readyState).toBe(3);
+		expect(get(health)).toBe('connected');
+	});
+
+	it('backs off while the Home Assistant panel session is refused', async () => {
+		Object.defineProperty(window, 'parent', {
+			configurable: true,
+			value: { hassConnection: Promise.resolve({ auth: { data: { access_token: 'panel' } } }) }
+		});
+		mode = 'refuses';
+		startConnection({ hassUrl: 'http://localhost:8123' });
+		await vi.advanceTimersByTimeAsync(2 * 60 * 60_000);
+		expect(sockets.length).toBeGreaterThan(20);
+		expect(sockets.length).toBeLessThan(40);
+		mode = 'answers';
+		await vi.advanceTimersByTimeAsync(5 * 60_000);
+		expect(get(health)).toBe('connected');
+	});
+
+	describe('with a saved sign-in', () => {
+		const navigation = { href: '' };
+		const answer = (status: number) => new Response('{}', { status });
+
+		beforeEach(() => {
+			navigation.href = '';
+			vi.stubGlobal('document', {
+				location: navigation,
+				addEventListener: vi.fn(),
+				removeEventListener: vi.fn()
+			});
+		});
+
+		function signedIn(expires: number) {
+			localStorage.hearthTokens = JSON.stringify({
+				hassUrl: 'http://localhost:8123',
+				clientId: 'http://localhost:3000/',
+				access_token: 'access',
+				refresh_token: 'refresh',
+				expires,
+				expires_in: 1800
+			});
+		}
+
+		it('gives up on a token renewal that never answers', async () => {
+			signedIn(Date.now() - 1000);
+			vi.stubGlobal(
+				'fetch',
+				vi.fn(() => new Promise(() => {}))
+			);
+			startConnection({ hassUrl: 'http://localhost:8123' });
+			await vi.advanceTimersByTimeAsync(19_000);
+			expect(get(failedAttempts)).toBe(0);
+			await vi.advanceTimersByTimeAsync(5_000);
+			expect(get(failedAttempts)).toBe(1);
+			expect(get(connectionError)).toBe('cannot_connect');
+			expect(fetch).toHaveBeenCalledTimes(2);
+		});
+
+		it('gives up on a code exchange that never answers', async () => {
+			const callback = new URL('http://localhost:3000/?auth_callback=1&code=test');
+			callback.searchParams.set(
+				'state',
+				btoa(JSON.stringify({ hassUrl: 'http://localhost:8123', clientId: callback.origin + '/' }))
+			);
+			vi.stubGlobal('location', callback);
+			vi.stubGlobal(
+				'fetch',
+				vi.fn(() => new Promise(() => {}))
+			);
+			startConnection({ hassUrl: 'http://localhost:8123' });
+			await vi.advanceTimersByTimeAsync(24_000);
+			expect(get(failedAttempts)).toBe(1);
+			expect(fetch).toHaveBeenCalledTimes(2);
+		});
+
+		it('gives the sign-in page a minute to load, then tries again in case leaving was cancelled', async () => {
+			startConnection({ hassUrl: 'http://localhost:8123' });
+			await vi.advanceTimersByTimeAsync(0);
+			expect(navigation.href).toContain('/auth/authorize');
+			navigation.href = '';
+			await vi.advanceTimersByTimeAsync(59_000);
+			expect(navigation.href).toBe('');
+			await vi.advanceTimersByTimeAsync(5_000);
+			expect(navigation.href).toContain('/auth/authorize');
+		});
+
+		it('signs saves with it while a configured token is refused', async () => {
+			signedIn(Date.now() + 60 * 60_000);
+			startConnection({ hassUrl: 'http://localhost:8123', token: 'screen' });
+			await vi.advanceTimersByTimeAsync(100);
+			mode = 'refuses';
+			sockets[0].close();
+			await vi.advanceTimersByTimeAsync(40_000);
+			expect(get(health)).toBe('lost');
+			const send = vi.fn<typeof fetch>(async () => answer(200));
+			vi.stubGlobal('fetch', send);
+			await authorizedFetch('/_api/save_config');
+			expect(new Headers(send.mock.calls[0][1]?.headers).get('Authorization')).toBe(
+				'Bearer access'
+			);
+		});
+
+		it('is not dropped when a configured token is refused instead', async () => {
+			signedIn(Date.now() + 60 * 60_000);
+			mode = 'refuses';
+			startConnection({ hassUrl: 'http://localhost:8123', token: 'wrong' });
+			await vi.advanceTimersByTimeAsync(60 * 60_000);
+			expect(localStorage.hearthTokens).toContain('refresh');
+		});
+
+		it.each([400, 403])('survives a passing %s while the page starts', async (status) => {
+			signedIn(Date.now() - 1000);
+			vi.stubGlobal(
+				'fetch',
+				vi.fn(
+					async () => new Response(JSON.stringify({ access_token: 'renewed', expires_in: 1800 }))
+				)
+			);
+			vi.mocked(fetch).mockImplementationOnce(async () => answer(status));
+			startConnection({ hassUrl: 'http://localhost:8123' });
+			await vi.advanceTimersByTimeAsync(4_000);
+			expect(get(health)).toBe('connected');
+			expect(navigation.href).toBe('');
+		});
+
+		it('soon asks for a new sign-in when the page starts with a revoked one', async () => {
+			signedIn(Date.now() - 1000);
+			vi.stubGlobal(
+				'fetch',
+				vi.fn(async () => answer(400))
+			);
+			startConnection({ hassUrl: 'http://localhost:8123' });
+			await vi.advanceTimersByTimeAsync(10_000);
+			expect(navigation.href).toContain('/auth/authorize');
+			expect(fetch).toHaveBeenCalledTimes(3);
+			expect(get(tokenNeeded)).toBe(false);
+		});
+
+		it('renews a token that expires while the socket opens instead of sending it', async () => {
+			signedIn(Date.now() + 5_000);
+			vi.stubGlobal(
+				'fetch',
+				vi.fn(
+					async () => new Response(JSON.stringify({ access_token: 'renewed', expires_in: 1800 }))
+				)
+			);
+			mode = 'stuck';
+			startConnection({ hassUrl: 'http://localhost:8123' });
+			await vi.advanceTimersByTimeAsync(6_000);
+			mode = 'answers';
+			sockets[0].dispatchEvent(new Event('open'));
+			await vi.advanceTimersByTimeAsync(3_100);
+			expect(sockets[0].sent).toEqual([]);
+			expect(sockets[1].sent[0]).toEqual({ type: 'auth', access_token: 'renewed' });
+			expect(get(health)).toBe('connected');
+		});
+
+		it('does not add up refusals with failures in between', async () => {
+			signedIn(Date.now() - 1000);
+			let renewals = 0;
+			vi.stubGlobal(
+				'fetch',
+				vi.fn(async () => answer(renewals++ % 2 ? 500 : 403))
+			);
+			startConnection({ hassUrl: 'http://localhost:8123' });
+			await vi.advanceTimersByTimeAsync(20 * 60_000);
+			expect(renewals).toBeGreaterThan(6);
+			expect(localStorage.hearthTokens).toContain('refresh');
+			expect(navigation.href).toBe('');
+		});
+
+		it('still signs saves while it is refused, and after a long refusal passed', async () => {
+			signedIn(Date.now() + 60_000);
+			let status = 403;
+			const send = vi.fn<typeof fetch>(async () =>
+				status === 200
+					? new Response(JSON.stringify({ access_token: 'renewed', expires_in: 1800 }))
+					: answer(status)
+			);
+			vi.stubGlobal('fetch', send);
+			startConnection({ hassUrl: 'http://localhost:8123' });
+			await vi.advanceTimersByTimeAsync(61_000);
+			holdReloads(true);
+			sockets[0].close();
+			await vi.advanceTimersByTimeAsync(12 * 60_000);
+			expect(get(health)).toBe('lost');
+			expect(localStorage.hearthTokens).toContain('refresh');
+			status = 200;
+			const signature = async () => {
+				await authorizedFetch('/_api/save_config');
+				return new Headers(send.mock.lastCall![1]?.headers).get('Authorization');
+			};
+			expect(await signature()).toBe('Bearer renewed');
+			await vi.advanceTimersByTimeAsync(5 * 60_000);
+			expect(get(health)).toBe('connected');
+			expect(await signature()).toBe('Bearer renewed');
+		});
+
+		it('waits for unsaved edits before it asks for a new one', async () => {
+			signedIn(Date.now() + 60_000);
+			vi.stubGlobal(
+				'fetch',
+				vi.fn(async () => answer(400))
+			);
+			startConnection({ hassUrl: 'http://localhost:8123' });
+			await vi.advanceTimersByTimeAsync(61_000);
+			holdReloads(true);
+			sockets[0].close();
+			await vi.advanceTimersByTimeAsync(60 * 60_000);
+			expect(navigation.href).toBe('');
+			holdReloads(false);
+			await vi.advanceTimersByTimeAsync(6 * 60_000);
+			expect(navigation.href).toContain('/auth/authorize');
+		});
+
+		it('does not leave when editing starts during the last refused renewal', async () => {
+			signedIn(Date.now() - 1000);
+			let refuse = () => {};
+			const renewal = vi.fn(async () => answer(400));
+			vi.stubGlobal('fetch', renewal);
+			startConnection({ hassUrl: 'http://localhost:8123' });
+			await vi.advanceTimersByTimeAsync(4_000);
+			renewal.mockImplementation(
+				() => new Promise((resolve) => (refuse = () => resolve(answer(400))))
+			);
+			await vi.advanceTimersByTimeAsync(3_000);
+			expect(renewal).toHaveBeenCalledTimes(3);
+			holdReloads(true);
+			refuse();
+			await vi.advanceTimersByTimeAsync(10 * 60_000);
+			expect(navigation.href).toBe('');
+			holdReloads(false);
+			await vi.advanceTimersByTimeAsync(3_000);
+			expect(navigation.href).toContain('/auth/authorize');
+		});
+
+		it('backs off from refused renewals when the socket cannot open either', async () => {
+			signedIn(Date.now() + 60_000);
+			vi.stubGlobal(
+				'fetch',
+				vi.fn(async () => answer(403))
+			);
+			startConnection({ hassUrl: 'http://localhost:8123' });
+			await vi.advanceTimersByTimeAsync(61_000);
+			mode = 'down';
+			sockets[0].close();
+			await vi.advanceTimersByTimeAsync(29_000);
+			expect(fetch).toHaveBeenCalledOnce();
+		});
+
+		it('keeps the sign-in through passing refusals', async () => {
+			signedIn(Date.now() + 60_000);
+			vi.stubGlobal(
+				'fetch',
+				vi.fn(async () => answer(403))
+			);
+			startConnection({ hassUrl: 'http://localhost:8123' });
+			await vi.advanceTimersByTimeAsync(61_000);
+			expect(get(health)).toBe('connected');
+			sockets[0].close();
+			await vi.advanceTimersByTimeAsync(3 * 60_000);
+			expect(get(health)).toBe('lost');
+			expect(localStorage.hearthTokens).toContain('refresh');
+			expect(navigation.href).toBe('');
+			vi.mocked(fetch).mockImplementation(
+				async () => new Response(JSON.stringify({ access_token: 'renewed', expires_in: 1800 }))
+			);
+			await vi.advanceTimersByTimeAsync(2 * 60_000);
+			expect(get(health)).toBe('connected');
+		});
+
+		it('asks for a new sign-in once the saved one stays refused', async () => {
+			signedIn(Date.now() + 60_000);
+			vi.stubGlobal(
+				'fetch',
+				vi.fn(async () => answer(400))
+			);
+			startConnection({ hassUrl: 'http://localhost:8123' });
+			await vi.advanceTimersByTimeAsync(61_000);
+			sockets[0].close();
+			await vi.advanceTimersByTimeAsync(8 * 60_000);
+			expect(navigation.href).toBe('');
+			await vi.advanceTimersByTimeAsync(60_000);
+			expect(localStorage.hearthTokens).toBeUndefined();
+			expect(navigation.href).toContain('/auth/authorize');
+		});
 	});
 });

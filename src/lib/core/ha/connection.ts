@@ -10,16 +10,20 @@ import {
 	ERR_INVALID_HTTPS_TO_HTTP,
 	Auth,
 	getAuth,
+	MSG_TYPE_AUTH_INVALID,
+	MSG_TYPE_AUTH_OK,
 	subscribeConfig,
 	subscribeEntities,
 	subscribeServices,
 	type AuthData,
 	type Connection,
+	type ConnectionOptions,
+	type HaWebSocket,
 	type HassConfig,
 	type HassServices
 } from 'home-assistant-js-websocket';
 import type { Configuration, PersistentNotification } from '../app/configuration';
-import { requestReload } from '../app/reload';
+import { reloadsHeld, requestReload } from '../app/reload';
 import { states } from './entities';
 
 /*
@@ -134,15 +138,17 @@ async function freshToken(auth: Auth): Promise<string> {
  */
 export async function authorizedFetch(input: string, init: RequestInit = {}): Promise<Response> {
 	let token: string | undefined;
-	if (session) {
+	const signer = session;
+	if (signer) {
 		try {
-			token = await freshToken(session);
+			token = await freshToken(signer);
 		} catch (error) {
 			console.warn(
 				'The signed-in session could not be renewed, signing with the stored token',
 				error
 			);
-			session = undefined;
+			// a reconnect may have brought a new session while this one was renewed
+			if (session === signer) session = undefined;
 		}
 	}
 	const auth = get(connection)?.options?.auth;
@@ -165,6 +171,7 @@ export const connectionError = writable<ConnectionError | undefined>();
 export const failedAttempts = writable(0);
 
 const PANEL_AUTH_PENDING = 'Waiting for Home Assistant panel authentication';
+const SIGN_IN_POSTPONED = 'Waiting for unsaved edits before signing in again';
 
 interface ParentAuth {
 	data?: { access_token?: string };
@@ -301,10 +308,149 @@ function openSubscriptions(conn: Connection) {
 		.catch((error) => failed('persistent notifications', error));
 }
 
+/** Settles like `promise`, or rejects with ERR_CONNECTION_LOST once `ms` have passed. */
+function within<T>(promise: Promise<T>, ms: number): Promise<T> {
+	return new Promise((resolve, reject) => {
+		const timer = setTimeout(() => reject(ERR_CONNECTION_LOST), ms);
+		promise.then(resolve, reject).finally(() => clearTimeout(timer));
+	});
+}
+
+const CONNECT_TIMEOUT_MS = 10_000;
+const SIGN_IN_TIMEOUT_MS = 20_000;
+
+/**
+ * Opens a signed-in socket, in place of the library's createSocket. That one
+ * waits forever for an answer to the sign-in, learns of a refusal only once the
+ * socket has finished closing, which a broken network can hold up, and hands
+ * over its socket even if the connection was closed in the meantime. Each of
+ * those could leave a screen disconnected for good or with two connections.
+ */
+async function openSocket(
+	{ auth }: ConnectionOptions,
+	isCurrent: () => boolean
+): Promise<HaWebSocket> {
+	if (!auth) throw ERR_HASS_HOST_REQUIRED;
+	if (auth.expired) await within(auth.refreshAccessToken(), SIGN_IN_TIMEOUT_MS);
+	if (!isCurrent()) throw ERR_CONNECTION_LOST;
+
+	return new Promise((resolve, reject) => {
+		const socket = new WebSocket(auth.wsUrl) as HaWebSocket;
+		const release = () => {
+			clearTimeout(timer);
+			socket.removeEventListener('open', handleOpen);
+			socket.removeEventListener('message', handleMessage);
+			socket.removeEventListener('close', handleClose);
+		};
+		const fail = (error: unknown) => {
+			release();
+			socket.close();
+			reject(error);
+		};
+		const handleClose = () => fail(ERR_CANNOT_CONNECT);
+		const handleOpen = () => {
+			// replaced while connecting, or expired since: the next attempt renews the token
+			if (!isCurrent() || auth.expired) {
+				fail(ERR_CONNECTION_LOST);
+				return;
+			}
+			clearTimeout(timer);
+			timer = setTimeout(handleClose, SIGN_IN_TIMEOUT_MS);
+			socket.send(JSON.stringify({ type: 'auth', access_token: auth.accessToken }));
+		};
+		const handleMessage = (event: MessageEvent) => {
+			const message = JSON.parse(event.data);
+			if (message.type === MSG_TYPE_AUTH_INVALID) fail(ERR_INVALID_AUTH);
+			if (message.type !== MSG_TYPE_AUTH_OK) return;
+			if (!isCurrent()) {
+				fail(ERR_CONNECTION_LOST);
+				return;
+			}
+			release();
+			socket.haVersion = message.ha_version;
+			// the library reserves id 1 for this and reads the grouped messages it allows
+			socket.send(
+				JSON.stringify({ type: 'supported_features', id: 1, features: { coalesce_messages: 1 } })
+			);
+			resolve(socket);
+		};
+		let timer = setTimeout(handleClose, CONNECT_TIMEOUT_MS);
+		socket.addEventListener('open', handleOpen);
+		socket.addEventListener('message', handleMessage);
+		socket.addEventListener('close', handleClose);
+	});
+}
+
+const PING_INTERVAL_MS = 30_000;
+const PING_TIMEOUT_MS = 10_000;
+let stopWatching: (() => void) | undefined;
+
+/**
+ * Replaces the socket when Home Assistant stops answering. A socket whose
+ * network went away without closing it still counts as open in the browser, so
+ * neither the library nor the connection banner would notice.
+ */
+function watchSocket(conn: Connection) {
+	stopWatching?.();
+	let checking = false;
+	const check = async () => {
+		if (checking || !conn.connected) return;
+		checking = true;
+		const generation = socketGeneration;
+		try {
+			await within(conn.ping(), PING_TIMEOUT_MS);
+		} catch {
+			if (get(connection) === conn && socketGeneration === generation) {
+				console.warn('Home Assistant stopped answering, reconnecting');
+				conn.reconnect(true);
+			}
+		} finally {
+			checking = false;
+		}
+	};
+	const handleVisibility = () => {
+		if (document.visibilityState === 'visible') void check();
+	};
+	const timer = setInterval(check, PING_INTERVAL_MS);
+	window.addEventListener('online', check);
+	document.addEventListener('visibilitychange', handleVisibility);
+	stopWatching = () => {
+		clearInterval(timer);
+		window.removeEventListener('online', check);
+		document.removeEventListener('visibilitychange', handleVisibility);
+		stopWatching = undefined;
+	};
+}
+
+const LEAVE_TIMEOUT_MS = 60_000;
+
+const RETRY_MS = 3000;
+/*
+ * Waits after each refused sign-in in a row. Home Assistant can ban an address
+ * after a few refusals, so only the first ones, which someone may be watching,
+ * are followed up quickly.
+ */
+const REFUSED_RETRY_MS = [RETRY_MS, RETRY_MS, 30_000, 60_000, 120_000, 300_000];
+/** Where a connection that had worked starts in REFUSED_RETRY_MS: past the quick ones. */
+const REFUSED_WHILE_RUNNING = 3;
+/*
+ * Refusals in a row before a saved sign-in is given up for a new one: soon while
+ * the page starts, when someone may be waiting for the sign-in page, and after
+ * several minutes on a dashboard that was running.
+ */
+const FORGET_SIGN_IN_AFTER = { starting: 3, running: 7 };
+let retryTimer: ReturnType<typeof setTimeout> | undefined;
+
+function refusedDelay(refusals: number) {
+	return REFUSED_RETRY_MS[Math.min(refusals, REFUSED_RETRY_MS.length) - 1];
+}
+
 export async function authentication(
 	configuration: Configuration,
 	/** False once a newer startConnection took over; the result is then discarded. */
-	isCurrent: () => boolean = () => true
+	isCurrent: () => boolean = () => true,
+	/** Whether a refusal drops the saved sign-in, so that the next attempt asks for a new one. */
+	forgetSignIn = true
 ) {
 	if (!configuration?.hassUrl) {
 		health.set('lost');
@@ -341,17 +487,26 @@ export async function authentication(
 			// itself, and Ingress does not reliably round-trip extra search params.
 			const isIngress = location.pathname.includes('/api/hassio_ingress/');
 			const redirectUrl = isIngress ? `${location.origin}${location.pathname}` : undefined;
-			auth = await getAuth({
+			const exchangesCode = new URLSearchParams(location.search).has('auth_callback');
+			const signedIn = exchangesCode || (await storedSignIn(hassUrl));
+			// without a sign-in, getAuth leaves for the sign-in page
+			if (!signedIn && reloadsHeld()) throw new Error(SIGN_IN_POSTPONED);
+			const signIn = getAuth({
 				...tokenStorage,
 				hassUrl,
 				limitHassInstance: true,
 				...(redirectUrl && { redirectUrl })
 			});
+			// it never settles when it leaves. The page gets time to load, but the
+			// user may also cancel leaving.
+			auth = await within(signIn, signedIn ? SIGN_IN_TIMEOUT_MS : LEAVE_TIMEOUT_MS);
 			clearAuthCallback();
-			if (auth.expired) await auth.refreshAccessToken();
 		}
 
-		const conn = await createConnection({ auth });
+		const conn = await createConnection({
+			auth,
+			createSocket: (options) => openSocket(options, isCurrent)
+		});
 		if (!isCurrent()) {
 			// a newer configuration is connecting; this socket must not become the app's
 			conn.close();
@@ -393,14 +548,22 @@ export async function authentication(
 		});
 		conn.addEventListener('reconnect-error', () => {
 			console.error('ERR_INVALID_AUTH.');
-			if (get(connection) === conn) health.set('lost');
+			if (get(connection) !== conn) return;
+			health.set('lost');
+			// the library never tries again after a refused sign-in
+			clearTimeout(retryTimer);
+			retryTimer = setTimeout(
+				() => runConnection(configuration, REFUSED_WHILE_RUNNING),
+				refusedDelay(REFUSED_WHILE_RUNNING)
+			);
 		});
 
+		watchSocket(conn);
 		openSubscriptions(conn);
 	} catch (error) {
 		if (!isCurrent()) return;
 		if (error === ERR_INVALID_AUTH && configuration.token) tokenNeeded.set(true);
-		handleError(error);
+		handleError(error, forgetSignIn);
 	}
 }
 
@@ -428,12 +591,12 @@ function errorCode(error: unknown): ConnectionError {
 	}
 }
 
-function handleError(error: unknown) {
+function handleError(error: unknown, forgetSignIn: boolean) {
 	connectionError.set(errorCode(error));
 	switch (error) {
 		case ERR_INVALID_AUTH:
 			console.error('ERR_INVALID_AUTH');
-			tokenStorage.clearTokens();
+			if (forgetSignIn) tokenStorage.clearTokens();
 			clearAuthCallback();
 			break;
 		case ERR_INVALID_AUTH_CALLBACK:
@@ -457,53 +620,74 @@ function handleError(error: unknown) {
 			console.error('ERR_INVALID_HTTPS_TO_HTTP');
 			break;
 		default:
-			if (error instanceof Error && error.message === PANEL_AUTH_PENDING) break;
+			if (
+				error instanceof Error &&
+				[PANEL_AUTH_PENDING, SIGN_IN_POSTPONED].includes(error.message)
+			) {
+				break;
+			}
 			console.error(error);
 	}
 	throw error;
 }
 
-const RETRY_MS = 3000;
-let retryTimer: ReturnType<typeof setInterval> | undefined;
 // bumped by every start, so an attempt from a superseded run cannot stop the
 // retry loop of the run that replaced it
 let currentRun = 0;
 
 /**
- * Authenticates and keeps retrying every few seconds until it succeeds. Calling
- * it again (after the token changed, say) restarts the loop; the library owns
- * reconnects once a connection exists, so success ends the loop for good.
+ * Authenticates and keeps retrying until it succeeds. Calling it again (after
+ * the token changed, say) starts over. Success ends it: from then on the
+ * library reconnects, and only a refused sign-in starts it again.
  */
 export function startConnection(configuration: Configuration) {
-	stopConnection();
-	connectionError.set(undefined);
-	failedAttempts.set(0);
-	const run = ++currentRun;
-	let connecting = false;
-	const attempt = async () => {
-		if (connecting || run !== currentRun) return;
-		connecting = true;
-		try {
-			await authentication(configuration, () => run === currentRun);
-			if (run === currentRun) {
-				clearInterval(retryTimer);
-				retryTimer = undefined;
-			}
-		} catch {
-			// retried on the interval
-			if (run === currentRun) failedAttempts.update((count) => count + 1);
-		} finally {
-			connecting = false;
-		}
-	};
-	void attempt();
-	retryTimer = setInterval(attempt, RETRY_MS);
+	runConnection(configuration, 0);
 	return stopConnection;
 }
 
+/** `refusals` is above 0 when a connection that had worked is being brought back. */
+function runConnection(configuration: Configuration, refusals: number) {
+	const running = refusals > 0;
+	const signer = session ?? get(connection)?.options?.auth;
+	stopConnection();
+	connectionError.set(undefined);
+	failedAttempts.set(0);
+	// saves still need signing while the connection is being brought back
+	if (running) session = signer;
+	// a dashboard that is up keeps its banner: what it shows is old
+	if (get(states)) health.set('lost');
+	const run = ++currentRun;
+	const isCurrent = () => run === currentRun;
+	const usesSavedSignIn = !configuration?.token && window.parent === window;
+	const forgetAfter = running ? FORGET_SIGN_IN_AFTER.running : FORGET_SIGN_IN_AFTER.starting;
+	let refusedInARow = refusals;
+	const attempt = async () => {
+		// an open editor needs the sign-in to save, should the refusals pass after all
+		const forgetSignIn = usesSavedSignIn && !reloadsHeld() && refusedInARow + 1 >= forgetAfter;
+		try {
+			await authentication(configuration, isCurrent, forgetSignIn);
+		} catch (error) {
+			if (!isCurrent()) return;
+			failedAttempts.update((count) => count + 1);
+			let delay = RETRY_MS;
+			if (error === ERR_INVALID_AUTH) {
+				refusals += 1;
+				refusedInARow += 1;
+				// with the saved sign-in gone, the next attempt opens the sign-in page
+				delay = forgetSignIn ? 0 : refusedDelay(refusals);
+			} else {
+				refusedInARow = 0;
+			}
+			retryTimer = setTimeout(attempt, delay);
+		}
+	};
+	void attempt();
+}
+
 export function stopConnection() {
-	if (retryTimer) clearInterval(retryTimer);
+	clearTimeout(retryTimer);
 	retryTimer = undefined;
+	stopWatching?.();
 	// an attempt still awaiting createConnection sees a stale run and discards its socket
 	currentRun += 1;
 	const previous = get(connection);

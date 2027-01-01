@@ -36,7 +36,9 @@
 
 	let { data }: { data: PageData } = $props();
 
-	let tokenPromptOpen = $state(false);
+	// opens once when a token becomes necessary; the boot screen button reopens it after a
+	// dismiss. Closes when a retry got through after all, as nobody may be there to do it.
+	let tokenPromptOpen = $derived($tokenNeeded);
 
 	// offline or a stale deploy: closed again, so the Sign in button retries
 	function loadTokenPrompt() {
@@ -46,10 +48,6 @@
 			throw error;
 		});
 	}
-	// opens once when a token becomes necessary; the boot screen button reopens it after a dismiss
-	$effect(() => {
-		if ($tokenNeeded) tokenPromptOpen = true;
-	});
 
 	// attempts run every 3s, so the cause shows after about 6s; that also covers
 	// the HA panel iframe while its parent session is still arriving
