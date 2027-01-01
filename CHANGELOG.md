@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.14.0] - 2027-01-01
+
+### Changed
+
+- Size the camera popup to the picture and the screen ([#86](https://github.com/knowald/ha-hearth/pull/86))
+- Show the star in popups only on screens that offer favorites ([#87](https://github.com/knowald/ha-hearth/pull/87))
+
+### Added
+
+- Choose where favorites are offered: on phone-width screens, on every screen or nowhere ([#87](https://github.com/knowald/ha-hearth/pull/87))
+- Add a Reload button to the message about a lost connection ([#94](https://github.com/knowald/ha-hearth/pull/94))
+
+### Removed
+
+- Remove the attributes and the entity id from the camera popup ([#86](https://github.com/knowald/ha-hearth/pull/86))
+
+### Fixed
+
+- Reconnect to Home Assistant by itself when a wall panel loses its connection ([#94](https://github.com/knowald/ha-hearth/pull/94))
+- Keep the saved sign-in when Home Assistant refuses it only for a moment ([#94](https://github.com/knowald/ha-hearth/pull/94))
+- Keep the page open when Reload is pressed while Hearth cannot be reached ([#94](https://github.com/knowald/ha-hearth/pull/94))
+- Hide the stream token of a camera from its attributes ([#86](https://github.com/knowald/ha-hearth/pull/86))
+
 ## [0.13.0] - 2026-12-07
 
 ### Added
@@ -388,6 +411,7 @@
 
 - Make blur work everywhere in the application
 
+[0.14.0]: https://github.com/knowald/ha-hearth/releases/tag/0.14.0
 [0.13.0]: https://github.com/knowald/ha-hearth/releases/tag/0.13.0
 [0.12.2]: https://github.com/knowald/ha-hearth/releases/tag/0.12.2
 [0.12.1]: https://github.com/knowald/ha-hearth/releases/tag/0.12.1
